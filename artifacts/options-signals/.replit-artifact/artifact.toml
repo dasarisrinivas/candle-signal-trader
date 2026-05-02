@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "Options Signal Dashboard"
+version = "1.0.0"
+id = "artifacts/options-signals"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 25472
+
+[services.development]
+run = "pnpm --filter @workspace/options-signals run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/options-signals", "run", "build" ]
+publicDir = "artifacts/options-signals/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "25472"
+BASE_PATH = "/"
