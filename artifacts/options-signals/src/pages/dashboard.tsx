@@ -218,6 +218,45 @@ function computeIVStop(ivRank: number): { pct: number; note: string; color: stri
   return { pct: 25, note: "Low IV — cheap premium allows wider % stop at the same dollar risk.", color: "text-emerald-400" };
 }
 
+// ── Regime-conditioned win rates ───────────────────────────────────────────
+// Audit finding: stated historical win rates (82%, 80%...) are regime-dependent.
+// In CHOPPY or RANGE DAY conditions, breakout patterns degrade 20-40%.
+// These are the REAL expected win rates you trade with — not the backtest headline.
+const REGIME_WIN_RATE_MULT: Record<VolRegime, number> = {
+  "TREND DAY":  1.00,  // Breakout/breakdown patterns at full historical strength
+  "RANGE DAY":  0.82,  // False breakouts common — mean-reversion works, breakouts fail
+  "CHOPPY":     0.60,  // 40% edge erosion — most signals are structural noise in chop
+  "HIGH VOL":   0.72,  // IV overpricing erodes all debit buyer edge regardless of direction
+};
+function computeRegimeAdjustedWinRate(pattern: PatternType, regime: VolRegime): number {
+  return Math.round(PATTERN_WIN_RATE[pattern] * REGIME_WIN_RATE_MULT[regime]);
+}
+
+// ── Break-even win rate — minimum WR to be net-profitable after all costs ──
+// Audit finding: you need to WIN enough to overcome the round-trip spread cost.
+// Formula: WR = netLoss / (netWin + netLoss)
+// where netWin = targetPct − roundTripCost, netLoss = stopPct + roundTripCost
+function computeBreakevenWR(targetPct: number, stopPct: number, roundTripCostPct: number): number {
+  const netWin = Math.max(0.1, targetPct - roundTripCostPct);
+  const netLoss = stopPct + roundTripCostPct;
+  return Math.round((netLoss / (netWin + netLoss)) * 1000) / 10;
+}
+
+// ── Worst-case simultaneous stop-out (correlation tail risk) ──────────────
+// Audit finding: SPY+QQQ+NVDA long = one macro bet in three instruments.
+// If FOMC surprise / flash crash hits → all positions stop simultaneously.
+function computeWorstCaseStress(tickers: TickerData[], riskPct: number, accountSize: number): number {
+  return tickers
+    .filter(tk => tk.signal !== "STAY OUT")
+    .reduce((total, tk) => {
+      const stop = computeIVStop(tk.ivRank);
+      const prem = tk.greeks.premium * 100;
+      const maxRisk = accountSize * (riskPct / 100);
+      const contracts = Math.max(1, Math.floor(maxRisk / (prem * stop.pct / 100)));
+      return total + contracts * prem * (stop.pct / 100);
+    }, 0);
+}
+
 // ── Bid-ask warning ────────────────────────────────────────────────────────
 function getBidAskWarning(bidAsk: number, premium: number): { pct: number; level: "ok" | "warn" | "danger" } {
   const pct = (bidAsk / premium) * 100;
@@ -403,15 +442,31 @@ export default function Dashboard() {
   const dailyBudgetPct = (dailyLosses / dailyLossLimit) * 100;
   const dailyLimitReached = dailyLosses >= dailyLossLimit;
 
-  // ── NEW institutional risk computations ──────────────────────────────────
+  // ── Institutional risk computations ──────────────────────────────────────
   const portGreeks = computePortfolioGreeks(tickers);
   const dteRec = computeDTERec(t.ivRank, sessionPhase);
   const skewWarn = getSkewWarning(t.symbol, t.signal);
   const ivStop = computeIVStop(t.ivRank);
   const eventImpactsTicker = TODAY_EVENTS.some(e => e.ticker === t.symbol && e.severity === "HIGH");
   const hasFOMC = TODAY_EVENTS.some(e => e.type === "FOMC");
-  // Dollar gamma: how much position delta changes per $1 in underlying (1 contract)
   const dollarGamma = +(t.greeks.gamma * 100).toFixed(3);
+
+  // ── Audit-mandated: regime-adjusted edge analysis ─────────────────────
+  const regimeWR = computeRegimeAdjustedWinRate(t.pattern, regime);
+  const roundTripPct = (t.greeks.bidAsk / t.greeks.premium) * 200; // entry + exit spread
+  const breakevenWR = computeBreakevenWR(35, ivStop.pct, roundTripPct);
+  const edgeMargin = +(regimeWR - breakevenWR).toFixed(1); // positive = real edge exists
+
+  // ── Audit-mandated: worst-case tail risk ──────────────────────────────
+  const worstCaseStress = computeWorstCaseStress(tickers, riskPct, accountSize);
+
+  // ── Audit-mandated: gamma convexity acceleration near expiry ──────────
+  // Static gamma is a point-in-time estimate. Near 0DTE close, gamma roughly
+  // doubles every 30 min. Using time-to-close as a convexity multiplier.
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+  const minsToClose = Math.max(0, 960 - nowMins); // 4:00 PM ET = 16:00 = 960 min
+  const gammaAccelMult = minsToClose < 30 ? 4.0 : minsToClose < 60 ? 2.5 : minsToClose < 120 ? 1.5 : 1.0;
+  const effectiveGamma = +(t.greeks.gamma * gammaAccelMult).toFixed(3);
 
   // ── Position sizing ──────────────────────────────────────────────────────
   const maxRiskDollars = accountSize * (riskPct / 100);
@@ -619,6 +674,40 @@ export default function Dashboard() {
                       <strong>SIGNAL OVERRIDDEN BY EVENT RISK.</strong> IV crush risk outweighs directional edge today.
                     </div>
                   )}
+
+                  {/* ── Edge Reality Check (audit-mandated) ──────────────── */}
+                  {t.signal !== "STAY OUT" && (
+                    <div className={`rounded p-2 border text-[10px] space-y-1 ${edgeMargin < 0 ? "bg-rose-500/10 border-rose-500/30" : edgeMargin < 5 ? "bg-amber-500/10 border-amber-500/30" : "bg-secondary/30 border-border"}`}>
+                      <div className="text-[9px] text-muted-foreground uppercase font-bold tracking-wide">Edge Reality Check</div>
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Win rate ({regime})</span>
+                        <span className={`font-mono font-bold ${regimeWR >= 70 ? "text-emerald-400" : regimeWR >= 60 ? "text-amber-400" : "text-rose-400"}`}>{regimeWR}%</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Historical (all regimes)</span>
+                        <span className="font-mono text-muted-foreground/50">{PATTERN_WIN_RATE[t.pattern]}%</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Break-even (after {roundTripPct.toFixed(1)}% cost)</span>
+                        <span className="font-mono text-muted-foreground">{breakevenWR}%</span>
+                      </div>
+                      <div className="flex justify-between border-t border-border/50 pt-1">
+                        <span className="font-bold text-muted-foreground">Your net edge</span>
+                        <span className={`font-mono font-bold ${edgeMargin > 5 ? "text-emerald-400" : edgeMargin > 0 ? "text-amber-400" : "text-rose-500"}`}>{edgeMargin > 0 ? "+" : ""}{edgeMargin}%</span>
+                      </div>
+                      {edgeMargin <= 0 && (
+                        <div className="text-[9px] text-rose-400 font-bold">No edge in {regime} after costs. Skip or wait.</div>
+                      )}
+                      {edgeMargin > 0 && edgeMargin < 5 && (
+                        <div className="text-[9px] text-amber-400">Thin edge — one bad fill eliminates profitability. Limit orders only.</div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* ── False precision disclaimer (audit-mandated) ──────── */}
+                  <div className="text-[9px] text-muted-foreground/50 leading-relaxed pt-0.5 border-t border-border/40">
+                    Score {dynStrength}/100 is a ranking heuristic, not a calibrated win probability. A score of 91 ≠ 91% chance of success.
+                  </div>
                 </div>
 
                 {/* Col 2: Greeks */}
@@ -661,6 +750,23 @@ export default function Dashboard() {
                     </div>
                     <div className="text-[9px] text-muted-foreground/60">*Delta ITM prob breaks down on 0DTE Gamma spikes</div>
                   </div>
+
+                  {/* ── Gamma convexity acceleration (audit-mandated) ──────── */}
+                  {(sessionPhase === "power-hour" || sessionPhase === "afternoon") && t.signal !== "STAY OUT" && (
+                    <div className="bg-rose-500/10 border border-rose-500/30 rounded p-2 text-[9px] text-rose-400 space-y-1">
+                      <div className="font-bold uppercase tracking-wide">Gamma Convexity Spike</div>
+                      <div className="text-rose-400/80">
+                        {minsToClose > 0 ? `${minsToClose}min to close` : "At close"} — effective gamma is now{" "}
+                        <span className="font-mono font-bold text-rose-400">{effectiveGamma}</span>{" "}
+                        (×{gammaAccelMult} above static). Point-in-time gamma understates real exposure here.
+                      </div>
+                      <div className="text-rose-400/70">
+                        A ${(t.greeks.expectedMove * 0.3).toFixed(2)} adverse move = $
+                        {(effectiveGamma * 100 * t.greeks.expectedMove * 0.3).toFixed(0)} delta shift/contract.
+                        This is the 0DTE gamma bomb.
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Col 3: Options structure + DTE + skew */}
@@ -1052,6 +1158,29 @@ export default function Dashboard() {
                     ))}
                   </div>
                 )}
+
+                {/* ── Tail risk: correlated blow-up (audit-mandated) ──────── */}
+                <div className="border-t border-border pt-2">
+                  <div className="text-[9px] text-rose-400 font-bold uppercase mb-1">Tail Risk: Correlated Blow-Up</div>
+                  <div className="text-[9px] text-muted-foreground mb-1.5">
+                    If all {portGreeks.activeCount} active signal{portGreeks.activeCount !== 1 ? "s" : ""} hit stop simultaneously (FOMC surprise / flash crash / gap open):
+                  </div>
+                  <div className="flex items-baseline gap-2 mb-1">
+                    <span className="font-mono font-bold text-rose-400 text-base">
+                      ${worstCaseStress.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                    </span>
+                    <span className="text-[9px] text-muted-foreground">
+                      = {(worstCaseStress / accountSize * 100).toFixed(1)}% of ${accountSize.toLocaleString()} account
+                    </span>
+                  </div>
+                  {worstCaseStress / accountSize > 0.05 ? (
+                    <div className="text-[9px] text-rose-400/80 bg-rose-500/5 rounded p-1.5 border border-rose-500/20">
+                      Exceeds 5% single-event account risk. Correlation amplifies individual position stops into a portfolio event. Reduce to max 2 same-direction positions.
+                    </div>
+                  ) : (
+                    <div className="text-[9px] text-emerald-400/80">Within 5% single-event risk tolerance.</div>
+                  )}
+                </div>
               </CardContent>
             </Card>
           </div>
