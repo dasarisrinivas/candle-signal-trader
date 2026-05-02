@@ -1,0 +1,8 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "6DLkk0EAxnhjpG5uqoJOl"
+uri = "file://OptionsEdge_Signal_Architecture.md"
+type = "text"
+title = "OptionsEdge — Signal Generation Architecture"
